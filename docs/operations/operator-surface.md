@@ -857,6 +857,36 @@ opaque `history_id`. Neither route returns stored payloads, raw artifacts,
 local paths, secrets, or approval authority. Evidence navigation is limited to
 allowlisted owner routes, and expired readiness is labeled `stale`.
 
+For the Console timeline, use inclusive UTC `start`, exclusive UTC `end`
+and `window=true`. Each returned record has an opaque position. Advance
+through consumed positions only. When a page is exhausted follow its
+`next_cursor`, including on empty filtered pages. Changing the filters requires
+a fresh read. `focused=true` hides routine evidence reads while preserving
+failed, blocked, stale and actionable events. `summary=true` defers evidence
+routes to `GET /v1/governance-history/{history_id}`.
+
+For full history windows the Console can supply `X-Activity-Contains`, one
+necessary lowercase ASCII word or number of 3 to 128 characters. Only the
+safe projection is searched. Keep the same keyset query and page size, skip
+clear nonmatches before transfer and continue at the last examined key even
+when no candidates were returned. The Console applies the full phrase and
+display labels. The cursor binds the term. Summary and detail reads omit it.
+
+Migration `0017_history_order` indexes event time and identity on each source.
+It adds 16 ordering indexes and one partial index for the focused ledger view.
+The focused index omits routine successful reads while preserving denied and
+failed operations. Rehearse on an isolated copy at the expected volume before
+rollout. Standard index creation can block writers. Check build time, available
+space, query plans for both views and a denied event. Downgrading to
+`0016_instance_records` removes these indexes. The isolated migration check
+does not establish the impact on an active installation.
+The read merges bounded key sets before projecting the selected records. A
+recent read rechecks keys and source coverage every time and may reuse up to
+eight immutable ledger summaries in memory. Detail and mutable readiness
+records are evaluated afresh. Check source state before interpreting gaps.
+A page bound limits the records projected. Database work still depends on
+index selectivity, especially when many recent reads are hidden.
+
 No dashboard implementation is part of the current operator surface.
 
 ## Context Governance Gateway Packet Seam

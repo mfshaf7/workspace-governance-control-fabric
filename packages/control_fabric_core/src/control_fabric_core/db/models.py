@@ -15,6 +15,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -693,3 +694,33 @@ Index(
     RepositoryLifecycleDecisionRecord.policy_digest,
     RepositoryLifecycleDecisionRecord.outcome,
 )
+
+
+# Ascending indexes support reverse scans for the newest records.
+Index("ix_history_readiness_decisions", ReadinessDecision.created_at, ReadinessDecision.decision_id)
+Index("ix_history_lifecycle_transition_readiness", LifecycleTransitionReadinessRecord.created_at, LifecycleTransitionReadinessRecord.evaluation_id)
+Index("ix_history_delivery_art_readiness_receipts", DeliveryArtReadinessReceipt.evaluated_at, DeliveryArtReadinessReceipt.receipt_id)
+Index("ix_history_prototype_ingress_readiness_receipts", PrototypeIngressReadinessReceipt.evaluated_at, PrototypeIngressReadinessReceipt.receipt_id)
+Index("ix_history_repository_readiness_receipts", RepositoryReadinessReceipt.evaluated_at, RepositoryReadinessReceipt.receipt_id)
+Index("ix_history_repository_custody_decisions", RepositoryCustodyDecisionRecord.evaluated_at, RepositoryCustodyDecisionRecord.decision_id)
+Index("ix_history_repository_lifecycle_decisions", RepositoryLifecycleDecisionRecord.evaluated_at, RepositoryLifecycleDecisionRecord.decision_id)
+Index("ix_history_workspace_intake_evaluations", WorkspaceIntakeEvaluationRecord.created_at, WorkspaceIntakeEvaluationRecord.evaluation_id)
+Index("ix_history_workspace_inventory_evaluations", WorkspaceInventoryEvaluationRecord.created_at, WorkspaceInventoryEvaluationRecord.evaluation_id)
+Index("ix_history_workspace_inventory_lifecycle_evaluations", WorkspaceInventoryLifecycleEvaluationRecord.created_at, WorkspaceInventoryLifecycleEvaluationRecord.evaluation_id)
+Index("ix_history_prototype_landing_readiness", PrototypeLandingReadinessRecord.created_at, PrototypeLandingReadinessRecord.evaluation_id)
+Index("ix_history_prototype_maturity_readiness", PrototypeMaturityReadinessRecord.created_at, PrototypeMaturityReadinessRecord.evaluation_id)
+Index("ix_history_prototype_closure_readiness", PrototypeClosureReadinessRecord.created_at, PrototypeClosureReadinessRecord.evaluation_id)
+Index("ix_history_control_receipts", ControlReceipt.created_at, ControlReceipt.receipt_id)
+Index("ix_history_ledger_events", LedgerEvent.event_time, LedgerEvent.event_id)
+Index("ix_history_escalation_records", EscalationRecord.created_at, EscalationRecord.escalation_id)
+
+# A static predicate lets both engines prove that the focused query can
+# use this partial index. It is never constructed from request parameters.
+FOCUSED_LEDGER = text("""(
+  lower(substr(trim(action), length(trim(action)) - 4)) NOT IN ('.read', '_read', ' read', '-read')
+  OR lower(outcome) LIKE '%blocked%' OR lower(outcome) LIKE '%denied%'
+  OR lower(outcome) LIKE '%rejected%' OR lower(outcome) LIKE '%failed%'
+  OR lower(outcome) LIKE '%error%' OR lower(outcome) LIKE '%invalid%'
+)""")
+Index("ix_history_ledger_focused", LedgerEvent.event_time, LedgerEvent.event_id,
+      sqlite_where=FOCUSED_LEDGER, postgresql_where=FOCUSED_LEDGER)

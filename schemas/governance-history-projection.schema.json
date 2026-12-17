@@ -121,6 +121,10 @@
           "properties": {
             "category": { "type": ["string", "null"], "maxLength": 128 },
             "outcome": { "type": ["string", "null"], "maxLength": 128 },
+            "start": { "type": ["string", "null"], "format": "date-time" },
+            "end": { "type": ["string", "null"], "format": "date-time" },
+            "focused": { "type": "boolean" },
+            "summary": { "type": "boolean" },
             "subject": { "type": ["string", "null"], "maxLength": 128 }
           }
         },
@@ -132,6 +136,7 @@
             "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
             "returned": { "type": "integer", "minimum": 0, "maximum": 100 },
             "has_more": { "type": "boolean" },
+            "positions": { "type": "array", "maxItems": 100, "items": { "type": "string", "maxLength": 2048 } },
             "next_cursor": { "type": ["string", "null"], "maxLength": 2048 }
           }
         },

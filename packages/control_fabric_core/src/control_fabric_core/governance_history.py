@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 from base64 import urlsafe_b64decode, urlsafe_b64encode
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 import hmac
 import json
 import os
+import re
 from typing import Any, Callable, Iterable
 
-from sqlalchemy import Select, select
+from sqlalchemy import and_, literal, or_, select, union_all
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, defer, sessionmaker
 
 from .database import create_session_factory
 from .db.models import (
+    FOCUSED_LEDGER,
     ControlReceipt,
     DeliveryArtReadinessReceipt,
     EscalationRecord,
@@ -119,10 +123,10 @@ class _Source:
     model: type[Any]
     id_attr: str
     time_attr: str
-    projector: Callable[[Any, "_Source"], dict[str, Any]]
+    projector: Callable[[Any, "_Source", bool], dict[str, Any]]
 
 
-def _specific_readiness(row: Any, source: _Source) -> dict[str, Any]:
+def _specific_readiness(row: Any, source: _Source, summary: bool = False) -> dict[str, Any]:
     payload = _payload(row)
     native_id = str(getattr(row, source.id_attr))
     subject = _specific_subject(row, payload, source.source_id)
@@ -137,7 +141,7 @@ def _specific_readiness(row: Any, source: _Source) -> dict[str, Any]:
         subject=subject,
         outcome=outcome,
         freshness=_freshness(row, payload),
-        evidence_routes=_safe_references(row, payload),
+        evidence_routes=[] if summary else _safe_references(row, payload),
         next_action=_next_action(payload),
         metadata=_metadata(
             row,
@@ -160,7 +164,7 @@ def _specific_readiness(row: Any, source: _Source) -> dict[str, Any]:
     )
 
 
-def _control_receipt(row: ControlReceipt, source: _Source) -> dict[str, Any]:
+def _control_receipt(row: ControlReceipt, source: _Source, summary: bool = False) -> dict[str, Any]:
     return _projection(
         source=source,
         native_id=row.receipt_id,
@@ -169,7 +173,7 @@ def _control_receipt(row: ControlReceipt, source: _Source) -> dict[str, Any]:
         subject=row.target,
         outcome=row.outcome,
         freshness="not-applicable",
-        evidence_routes=_safe_references(row, {"artifact_refs": row.artifact_refs}),
+        evidence_routes=[] if summary else _safe_references(row, {"artifact_refs": row.artifact_refs}),
         next_action=_bounded_action(row.next_required_action),
         metadata={
             "profile_id": row.profile_id,
@@ -179,7 +183,7 @@ def _control_receipt(row: ControlReceipt, source: _Source) -> dict[str, Any]:
     )
 
 
-def _readiness_decision(row: ReadinessDecision, source: _Source) -> dict[str, Any]:
+def _readiness_decision(row: ReadinessDecision, source: _Source, summary: bool = False) -> dict[str, Any]:
     payload = {
         "authority_refs": row.authority_refs,
         "receipt_refs": row.receipt_refs,
@@ -192,17 +196,17 @@ def _readiness_decision(row: ReadinessDecision, source: _Source) -> dict[str, An
         subject=row.target,
         outcome=row.outcome,
         freshness="current",
-        evidence_routes=_safe_references(row, payload),
+        evidence_routes=[] if summary else _safe_references(row, payload),
         next_action=_bounded_action(row.escalation_path_when_blocked),
         metadata={
             "profile_id": row.profile_id,
             "reason_count": len(row.reasons),
-            "receipt_count": len(row.receipt_refs),
+            **({} if summary else {"receipt_count": len(row.receipt_refs)}),
         },
     )
 
 
-def _ledger_event(row: LedgerEvent, source: _Source) -> dict[str, Any]:
+def _ledger_event(row: LedgerEvent, source: _Source, summary: bool = False) -> dict[str, Any]:
     return _projection(
         source=source,
         native_id=row.event_id,
@@ -212,16 +216,16 @@ def _ledger_event(row: LedgerEvent, source: _Source) -> dict[str, Any]:
         subject=row.target,
         outcome=row.outcome,
         freshness="not-applicable",
-        evidence_routes=_safe_references(row, {"receipt_refs": row.receipt_refs}),
+        evidence_routes=[] if summary else _safe_references(row, {"receipt_refs": row.receipt_refs}),
         next_action=None,
         metadata={
             "source_snapshot_id": row.source_snapshot_id,
-            "receipt_count": len(row.receipt_refs),
+            **({} if summary else {"receipt_count": len(row.receipt_refs)}),
         },
     )
 
 
-def _escalation(row: EscalationRecord, source: _Source) -> dict[str, Any]:
+def _escalation(row: EscalationRecord, source: _Source, summary: bool = False) -> dict[str, Any]:
     return _projection(
         source=source,
         native_id=row.escalation_id,
@@ -230,7 +234,7 @@ def _escalation(row: EscalationRecord, source: _Source) -> dict[str, Any]:
         subject=row.trigger_id,
         outcome="action-required",
         freshness="current",
-        evidence_routes=_safe_references(row, {"evidence_refs": row.evidence_refs}),
+        evidence_routes=[] if summary else _safe_references(row, {"evidence_refs": row.evidence_refs}),
         next_action={
             "authority": row.owner_repo,
             "route": row.target_system,
@@ -356,6 +360,7 @@ class GovernanceHistoryService:
 
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
+        self._recent_ledger: dict[str, dict[str, Any]] = {}
 
     def list(
         self,
@@ -365,6 +370,12 @@ class GovernanceHistoryService:
         limit: int = DEFAULT_PAGE_SIZE,
         outcome: str | None = None,
         subject: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        window: bool = False,
+        focused: bool = False,
+        summary: bool = False,
+        literal: str | None = None,
     ) -> dict[str, Any]:
         normalized_category = _optional_filter(category, "category")
         normalized_outcome = _optional_filter(outcome, "outcome")
@@ -375,46 +386,64 @@ class GovernanceHistoryService:
             raise GovernanceHistoryRequestError(
                 f"limit must be between 1 and {MAX_PAGE_SIZE}",
             )
-        cursor_key = _decode_cursor(cursor) if cursor else None
-        source_scan = MAX_SOURCE_SCAN
-        records: list[dict[str, Any]] = []
-        statuses: list[dict[str, Any]] = []
-        selected_sources = tuple(
-            source for source in SOURCES
-            if normalized_category is None or source.category == normalized_category
-        )
+        lower, upper = _range_time(start), _range_time(end)
+        if lower and upper and lower >= upper:
+            raise GovernanceHistoryRequestError("start must precede end")
+        selection = [normalized_category, normalized_outcome, normalized_subject, start, end, focused, summary]
+        if literal is not None:
+            if not window or summary or not isinstance(literal, str) or not re.fullmatch("[a-z0-9]{3,128}", literal):
+                raise GovernanceHistoryRequestError("Invalid activity search window")
+            selection.append(literal)
+        binding = sha256(json.dumps(selection).encode()).hexdigest()
+        boundary = _decode_cursor(cursor, binding) if cursor else None
+        selected = [source for source in SOURCES if normalized_category in (None, source.category)]
+        # The common path reads only N+1 keys, then loads the winning rows by primary
+        # key. A missing table must not hide the remaining independent sources.
+        budget = min(MAX_SOURCE_SCAN, max(limit, 64)) if normalized_subject or normalized_outcome else limit
+        # The database can seek directly to the next key. Keep the same
+        # small row budget even when a term matches every record.
+        statuses = {source.source_id: {
+            "id": source.source_id, "category": source.category, "state": "available",
+            "scanned": 0, "truncated": False, "reason_code": None,
+        } for source in selected}
         try:
             with self._session_factory() as session:
-                for source in selected_sources:
-                    projected, status = self._read_source(
-                        session,
-                        source,
-                        cursor_key=cursor_key,
-                        scan_limit=source_scan,
-                    )
-                    statuses.append(status)
-                    records.extend(projected)
+                keys = _page_keys(session, selected, boundary, lower, upper, focused, budget + 1, statuses)
+                # Recheck ordering and availability every time. Only immutable ledger
+                # summaries are reusable. Never cache mutable decisions or details.
+                recent = summary and not cursor and budget <= 8
+                records = _load_selected(session, keys[:budget], statuses, summary,
+                                         self._recent_ledger if recent else {})
+                if recent:
+                    self._recent_ledger = {
+                        native: deepcopy(record) for (name, native), record in records.items()
+                        if name == "ledger-events"
+                    }
         except SQLAlchemyError as exc:
-            raise GovernanceHistoryUnavailable(
-                "governance-history storage is unavailable",
-            ) from exc
-
-        records.sort(key=_sort_key, reverse=True)
+            raise GovernanceHistoryUnavailable("governance-history storage is unavailable") from exc
         page: list[dict[str, Any]] = []
+        positions: list[str] = []
         examined = 0
-        boundary: dict[str, Any] | None = None
-        for record in records:
-            if examined >= MAX_SOURCE_SCAN or len(page) >= limit:
-                break
+        for key in keys[:budget]:
             examined += 1
-            boundary = record
+            source_id, native_id, _ = key
+            statuses[source_id]["scanned"] += 1
+            record = records.get((source_id, native_id))
+            if not record:
+                continue
+            if focused and _routine(record):
+                continue
+            if literal and not _contains_activity_term(record, literal):
+                continue
             if _matches(record, outcome=normalized_outcome, subject=normalized_subject):
                 page.append(record)
-        has_more = (
-            examined < len(records)
-            or any(status["truncated"] for status in statuses)
-        )
-        next_cursor = _encode_cursor(boundary) if boundary and has_more else None
+                if window:
+                    positions.append(_encode_cursor(key, binding))
+                if len(page) == limit:
+                    break
+        has_more = examined < len(keys)
+        next_cursor = _encode_cursor(keys[examined - 1], binding) if has_more else None
+        statuses = list(statuses.values())
         partial = any(status["state"] != "available" for status in statuses)
         return {
             "schema_version": 1,
@@ -424,12 +453,15 @@ class GovernanceHistoryService:
                 "category": normalized_category,
                 "outcome": normalized_outcome,
                 "subject": normalized_subject,
+                **({"summary": True} if summary else {}),
+                **({"start": start, "end": end, "focused": focused} if window or start or end or focused else {}),
             },
             "page": {
                 "limit": limit,
                 "returned": len(page),
                 "has_more": has_more,
                 "next_cursor": next_cursor,
+                **({"positions": positions} if window else {}),
             },
             "sources": statuses,
             "records": page,
@@ -447,7 +479,7 @@ class GovernanceHistoryService:
                     raise GovernanceHistoryNotFound(
                         "governance-history record was not found",
                     )
-                record = source.projector(row, source)
+                record = source.projector(row, source, False)
         except GovernanceHistoryNotFound:
             raise
         except SQLAlchemyError as exc:
@@ -466,47 +498,104 @@ class GovernanceHistoryService:
             "record": record,
         }
 
-    def _read_source(
-        self,
-        session: Session,
-        source: _Source,
-        *,
-        cursor_key: tuple[str, str] | None,
-        scan_limit: int,
-    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        time_column = getattr(source.model, source.time_attr)
-        id_column = getattr(source.model, source.id_attr)
-        statement: Select[Any] = select(source.model).order_by(
-            time_column.desc(),
-            id_column.desc(),
-        ).limit(scan_limit + 1)
-        if cursor_key is not None:
-            cursor_time = datetime.fromisoformat(cursor_key[0].replace("Z", "+00:00"))
-            statement = statement.where(time_column <= cursor_time)
+
+def _range_time(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        if len(value) > 40 or "T" not in value:
+            raise ValueError
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError) as exc:
+        raise GovernanceHistoryRequestError("Expected a timestamp with timezone") from exc
+
+
+def _routine(record: dict[str, Any]) -> bool:
+    return (record["action"].lower().endswith((".read", "_read", " read", "-read"))
+            and not record["next_action"] and record["freshness"] != "stale"
+            and not any(word in record["outcome"].lower() for word in _PROTECTED))
+
+
+_PROTECTED = ("blocked", "denied", "rejected", "failed", "error", "invalid")
+
+
+def _keys(source, boundary, lower, upper, focused, size):
+    time = getattr(source.model, source.time_attr)
+    key = getattr(source.model, source.id_attr)
+    statement = select(literal(source.source_id).label("origin"), key.label("native"), time.label("stamp"))
+    if lower:
+        statement = statement.where(time >= lower)
+    if upper:
+        statement = statement.where(time < upper)
+    if boundary:
+        owner, native, stamp = boundary
+        if owner == source.source_id:
+            statement = statement.where(or_(time < stamp, and_(time == stamp, key < native)))
+        elif source.source_id < owner:
+            statement = statement.where(time <= stamp)
+        else:
+            statement = statement.where(time < stamp)
+    if focused and source.model is LedgerEvent:
+        # Only ledger reads are known to have neither expiry nor a next action.
+        statement = statement.where(FOCUSED_LEDGER)
+    return select(statement.order_by(time.desc(), key.desc()).limit(size).subquery())
+
+
+def _unavailable(status):
+    status.update(state="unavailable", reason_code="storage-unavailable")
+
+
+def _page_keys(session, sources, boundary, lower, upper, focused, size, statuses):
+    statements = {s.source_id: _keys(s, boundary, lower, upper, focused, size) for s in sources}
+    def read(queries):
+        rows = union_all(*queries).subquery()
+        return list(session.execute(select(rows).order_by(
+            rows.c.stamp.desc(), rows.c.origin.desc(), rows.c.native.desc()).limit(size)))
+    try:
+        return read(list(statements.values()))
+    except SQLAlchemyError:
+        session.rollback()
+        # Diagnose source coverage only on the exceptional path, then retry the merge.
+        available = []
+        for name, statement in statements.items():
+            try:
+                session.execute(statement.limit(1)).first()
+                available.append(statement)
+            except SQLAlchemyError:
+                session.rollback()
+                _unavailable(statuses[name])
+        return read(available) if available else []
+
+
+def _load_selected(session, keys, statuses, summary, cached):
+    grouped = {}
+    result = {}
+    for source_id, native_id, stamp in keys:
+        if source_id == "ledger-events" and native_id in cached and (
+            cached[native_id]["occurred_at"] == _timestamp(stamp)
+        ):
+            result[source_id, native_id] = cached[native_id]
+            continue
+        grouped.setdefault(source_id, []).append(native_id)
+    for name, ids in grouped.items():
+        source = SOURCE_BY_ID[name]
+        key = getattr(source.model, source.id_attr)
         try:
-            rows = list(session.scalars(statement))
+            query = select(source.model).where(key.in_(ids))
+            if summary and source.model is LedgerEvent:
+                query = query.options(defer(LedgerEvent.receipt_refs))
+            rows = list(session.scalars(query))
+            if len(rows) != len(ids):
+                _unavailable(statuses[name])
+            for row in rows:
+                result[name, getattr(row, source.id_attr)] = source.projector(row, source, summary)
         except SQLAlchemyError:
             session.rollback()
-            return [], {
-                "id": source.source_id,
-                "category": source.category,
-                "state": "unavailable",
-                "scanned": 0,
-                "truncated": False,
-                "reason_code": "storage-unavailable",
-            }
-        truncated = len(rows) > scan_limit
-        projected = [source.projector(row, source) for row in rows[:scan_limit]]
-        if cursor_key is not None:
-            projected = [record for record in projected if _sort_key(record) < cursor_key]
-        return projected, {
-            "id": source.source_id,
-            "category": source.category,
-            "state": "available",
-            "scanned": min(len(rows), scan_limit),
-            "truncated": truncated,
-            "reason_code": None,
-        }
+            _unavailable(statuses[name])
+    return result
 
 
 def build_governance_history_runtime(
@@ -747,41 +836,43 @@ def _decode_history_id(value: str) -> tuple[str, str]:
     return payload["source"], payload["id"]
 
 
-def _encode_cursor(record: dict[str, Any]) -> str:
-    raw = json.dumps(
-        {
-            "v": 1,
-            "occurred_at": record["occurred_at"],
-            "history_id": record["history_id"],
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+def _encode_cursor(key, binding: str) -> str:
+    source, native, stamp = key
+    raw = json.dumps([2, binding, source, native, _timestamp(stamp)], separators=(",", ":"), ensure_ascii=False)
+    return urlsafe_b64encode(raw.encode()).decode().rstrip("=")
 
 
-def _decode_cursor(value: str) -> tuple[str, str]:
-    if len(value) > 2048:
-        raise GovernanceHistoryRequestError("cursor is malformed")
+def _decode_cursor(value: str, binding: str) -> tuple[str, str, datetime]:
     try:
-        payload = json.loads(urlsafe_b64decode(value + "=" * (-len(value) % 4)))
-        if (
-            not isinstance(payload, dict)
-            or set(payload) != {"v", "occurred_at", "history_id"}
-            or payload["v"] != 1
-            or not isinstance(payload["occurred_at"], str)
-            or not isinstance(payload["history_id"], str)
-        ):
+        if len(value) > 2048 or not value.isascii():
             raise ValueError
-        datetime.fromisoformat(payload["occurred_at"].replace("Z", "+00:00"))
-        _decode_history_id(payload["history_id"])
-    except (ValueError, json.JSONDecodeError, GovernanceHistoryNotFound) as exc:
-        raise GovernanceHistoryRequestError("cursor is malformed") from exc
-    return payload["occurred_at"], payload["history_id"]
+        raw = urlsafe_b64decode(value + "=" * (-len(value) % 4))
+        version, scope, name, native, stamp = json.loads(raw)
+        if (version != 2 or scope != binding or not isinstance(name, str) or name not in SOURCE_BY_ID
+                or not isinstance(native, str) or not 0 < len(native) <= 192 or not isinstance(stamp, str)):
+            raise ValueError
+        time = _range_time(stamp)
+        if time is None:
+            raise ValueError
+        return name, native, time
+    except (ValueError, TypeError, GovernanceHistoryRequestError) as exc:
+        raise GovernanceHistoryRequestError("cursor is malformed or belongs to another filter") from exc
 
 
-def _sort_key(record: dict[str, Any]) -> tuple[str, str]:
-    return record["occurred_at"], record["history_id"]
+def _contains_activity_term(record: dict[str, Any], literal: str) -> bool:
+    # Only safe projected fields are searchable. Include normalized outcomes
+    # and categories when a display term can differ from its raw value.
+    metadata = record["metadata"]
+    values = (
+        "workspace-governance-control-fabric wgcf governance",
+        "state-change blocker receipt",
+        "informational succeeded started waiting blocked failed stale",
+        record["actor"], record["category"], record["action"], record["subject"],
+        record["history_id"], record["summary"], record["outcome"],
+        *(metadata.get(key) for key in ("causation_id", "causation_ref", "correlation_id", "run_ref")),
+        *(item["ref"] for item in record["evidence_routes"]),
+    )
+    return any(isinstance(value, str) and literal in value.lower() for value in values)
 
 
 def _matches(

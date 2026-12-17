@@ -408,6 +408,37 @@ class ApiTests(TestCase):
             ],
         )
 
+    def test_governance_history_summary_window_forwards_utc_selection(self) -> None:
+        app, history = self.governance_history_app()
+        headers = {
+            "x-wgcf-caller-id": "governance-operations-console",
+            "x-wgcf-caller-secret": "h" * 32,
+        }
+        query = ("?limit=8&window=true&summary=true&focused=true"
+                 "&start=2026-12-16T00:00:00Z&end=2026-12-17T00:00:00Z")
+        status, _ = asyncio.run(asgi_request_json(
+            "GET", "/v1/governance-history" + query, app=app, headers=headers,
+        ))
+        self.assertEqual(status, 200)
+        self.assertEqual(history.calls[0][1], {
+            "category": None, "cursor": None, "limit": 8, "outcome": None,
+            "subject": None, "window": True, "summary": True, "focused": True,
+            "start": "2026-12-16T00:00:00Z", "end": "2026-12-17T00:00:00Z",
+        })
+
+    def test_history_narrowing_is_authenticated_and_forwarded(self) -> None:
+        app, history = self.governance_history_app()
+        headers = {
+            "x-wgcf-caller-id": "governance-operations-console",
+            "x-wgcf-caller-secret": "h" * 32,
+            "x-activity-contains": "alpha",
+        }
+        status, _ = asyncio.run(asgi_request_json(
+            "GET", "/v1/governance-history?window=true", app=app, headers=headers,
+        ))
+        self.assertEqual(status, 200)
+        self.assertEqual(history.calls[0][1]["literal"], "alpha")
+
     def test_governance_history_rejects_anonymous_access(self) -> None:
         app, history = self.governance_history_app()
 

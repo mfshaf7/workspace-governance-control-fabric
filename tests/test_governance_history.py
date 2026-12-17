@@ -165,6 +165,29 @@ class GovernanceHistoryTests(TestCase):
         second_ids = {record["history_id"] for record in second["records"]}
         self.assertFalse(first_ids & second_ids)
 
+    def test_candidate_windows_retain_safe_references_and_bind_search(self) -> None:
+        expected = self.service.list(category="escalation", subject="alpha")["records"]
+        self.assertEqual(len(expected), 1)
+        cursor = None
+        matches = []
+        for _ in range(30):
+            page = self.service.list(literal="1198", limit=1, window=True, cursor=cursor)
+            self.assertEqual(len(page["records"]), len(page["page"]["positions"]))
+            matches.extend(page["records"])
+            cursor = page["page"]["next_cursor"]
+            if not cursor:
+                break
+            with self.assertRaises(GovernanceHistoryRequestError):
+                self.service.list(literal="changed", window=True, cursor=cursor)
+        self.assertIsNone(cursor)
+        self.assertIn(expected[0], matches)
+        self.assertEqual(self.service.list(literal="mustnotappear", window=True)["records"], [])
+        for term in ("", "ab", "a b", "x" * 129):
+            with self.assertRaises(GovernanceHistoryRequestError):
+                self.service.list(literal=term, window=True)
+        with self.assertRaises(GovernanceHistoryRequestError):
+            self.service.list(literal="1198", window=True, summary=True)
+
     def test_filters_and_detail_preserve_owner_routes(self) -> None:
         result = self.service.list(category="escalation", subject="ALPHA")
 
@@ -232,3 +255,83 @@ class GovernanceHistoryTests(TestCase):
 
         validator.validate(listed)
         validator.validate(detail)
+
+    def test_focused_index_retains_denials_and_hides_only_routine_reads(self) -> None:
+        from sqlalchemy import inspect
+        indexes = inspect(self.engine).get_indexes("ledger_events")
+        self.assertIn("ix_history_ledger_focused", {i["name"] for i in indexes})
+        at = self.now + timedelta(minutes=1)
+        outcomes = ["denied", "rejected", "blocked", "error", "failed", "invalid", "succeeded"]
+        with self.sessions.begin() as session:
+            session.add_all(LedgerEvent(
+                event_id="read-" + status, event_time=at, actor="operator",
+                action="artifact.registry.read", target="history", outcome=status, receipt_refs=[],
+            ) for status in outcomes)
+        result = self.service.list(start=at.isoformat(), window=True, focused=True, summary=True, limit=8)
+        self.assertEqual({r["outcome"] for r in result["records"]}, set(outcomes[:-1]))
+
+    def test_global_key_budget_ties_and_bound_filters(self) -> None:
+        from sqlalchemy import event
+        at = self.now + timedelta(minutes=1)
+        with self.sessions.begin() as session:
+            session.add_all(LedgerEvent(
+                event_id=f"ledger-{i}", event_time=at, actor="operator",
+                action="artifact.registry.read" if i >= 517 else "created",
+                target="example", outcome="failed" if i == 599 else "succeeded",
+                receipt_refs=[],
+            ) for i in range(600))
+        calls = []
+        event.listen(self.engine, "before_cursor_execute", lambda *args: calls.append(args[2]))
+        query = dict(start=at.isoformat(), end=(at + timedelta(seconds=1)).isoformat(),
+                     window=True, focused=True)
+        head = self.service.list(limit=8, **query)
+        self.assertEqual(len(head["records"]), 8)
+        self.assertEqual(sum(s["scanned"] for s in head["sources"]), 8)
+        self.assertEqual(len(calls), 2)
+        calls.clear()
+        recent = self.service.list(summary=True, limit=8, **query)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("receipt_refs", calls[-1])
+        self.assertTrue(all(not r["evidence_routes"] for r in recent["records"]))
+        calls.clear()
+        self.assertEqual(self.service.list(summary=True, limit=8, **query), recent)
+        self.assertEqual(len(calls), 1)
+        with self.sessions.begin() as session:
+            session.add(LedgerEvent(event_id="z-new", event_time=at, actor="operator",
+                                    action="created", target="test", outcome="succeeded"))
+        self.assertEqual(self.service.list(summary=True, limit=8, **query)["records"][0]["subject"], "test")
+        with self.sessions.begin() as session:
+            session.delete(session.get(LedgerEvent, "z-new"))
+        self.assertEqual(len(head["page"]["positions"]), 8)
+        self.assertEqual(head["page"]["next_cursor"], head["page"]["positions"][-1])
+        with self.assertRaises(GovernanceHistoryRequestError):
+            self.service.list(cursor=head["page"]["next_cursor"], focused=False)
+        with self.assertRaises(GovernanceHistoryRequestError):
+            self.service.list(start=at.isoformat(), end=at.isoformat())
+        with self.assertRaises(GovernanceHistoryRequestError):
+            self.service.list(start="2026-01-01T06:00")
+        seen = []
+        cursor = None
+        for _ in range(8):
+            page = self.service.list(limit=93, cursor=cursor, **query)
+            seen.extend(page["records"])
+            cursor = page["page"]["next_cursor"]
+            if not cursor:
+                break
+        self.assertIsNone(cursor)
+        self.assertEqual(len({r["history_id"] for r in seen}), 518)
+        self.assertEqual(len(seen), 518)
+        calls.clear()
+        dense = self.service.list(limit=100, literal="example", **query)
+        self.assertEqual(len(dense["records"]), 100)
+        self.assertEqual(sum(s["scanned"] for s in dense["sources"]), 100)
+        self.assertEqual(len(calls), 2)
+        sparse = self.service.list(limit=100, literal="nonmatching", **query)
+        self.assertEqual(sparse["records"], [])
+        self.assertTrue(sparse["page"]["next_cursor"])
+        self.assertEqual(sum(s["scanned"] for s in sparse["sources"]), 100)
+        self.assertEqual(len([r for r in seen if r["outcome"] == "failed"]), 1)
+        self.assertEqual(head["records"], seen[:8])
+        schema = json.loads((REPO_ROOT / "schemas/governance-history-projection.schema.json").read_text())
+        Draft202012Validator(schema).validate(head)
+        self.assertEqual(self.service.list(end=at.isoformat())["records"][0]["subject"], "prototype:alpha")

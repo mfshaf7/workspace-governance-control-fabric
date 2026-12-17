@@ -946,12 +946,23 @@ def create_app(
         limit: int = Query(25, description="Maximum records to return, from 1 through 100."),
         outcome: str | None = Query(None, description="Optional exact outcome filter."),
         subject: str | None = Query(None, description="Optional case-insensitive subject filter."),
+        start: str | None = Query(None, description="Inclusive timestamp with timezone."),
+        end: str | None = Query(None, description="Exclusive timestamp with timezone."),
+        window: bool = Query(False, description="Return each record's opaque continuation for merged timelines."),
+        summary: bool = Query(False, description="Defer evidence routes to authenticated detail."),
+        focused: bool = Query(False, description="Exclude successful routine evidence reads."),
     ) -> dict[str, Any]:
         try:
             service, authorizer = governance_history_runtime()
             caller_id, caller_secret = _registry_caller(request)
             authorizer.authorize(caller_id, caller_secret)
-            return service.list(
+            literal = request.headers.get("x-activity-contains")
+            selection = {"start": start, "end": end, "window": window, "focused": focused, "summary": summary}
+            if literal is not None:
+                selection["literal"] = literal
+            return await run_in_threadpool(
+                service.list,
+                **(selection if start or end or window or focused or summary or literal is not None else {}),
                 category=category,
                 cursor=cursor,
                 limit=limit,
@@ -1221,7 +1232,7 @@ def create_app(
             service, authorizer = governance_history_runtime()
             caller_id, caller_secret = _registry_caller(request)
             authorizer.authorize(caller_id, caller_secret)
-            return service.detail(history_id)
+            return await run_in_threadpool(service.detail, history_id)
         except GovernanceHistoryError as exc:
             raise _governance_history_http_exception(exc) from exc
 
