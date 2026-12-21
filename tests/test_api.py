@@ -823,17 +823,25 @@ class ApiTests(TestCase):
         self.assertEqual(readiness["mutation_boundary"], "fabric-local decision record only")
 
     def test_readiness_evaluate_endpoint_blocks_unknown_targets(self) -> None:
-        status, payload = asyncio.run(
-            asgi_post_json(
-                "/v1/readiness/evaluate",
-                {
-                    "profile": "local-read-only",
-                    "target": "repo:not-a-governed-repo",
-                },
-            ),
-        )
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as temp_dir:
+            root = Path(temp_dir)
+            ledger = root / "ledger.jsonl"
+            status, payload = asyncio.run(
+                asgi_post_json(
+                    "/v1/readiness/evaluate",
+                    {
+                        "ledger": str(ledger),
+                        "profile": "local-read-only",
+                        "receipt_dir": str(root / "receipts"),
+                        "target": "repo:not-a-governed-repo",
+                    },
+                ),
+            )
+            self.assertEqual(status, 200)
+            event = json.loads(ledger.read_text(encoding="utf-8"))
+            self.assertEqual(event["target"], "repo:not-a-governed-repo")
+            self.assertEqual(event["outcome"], "blocked")
 
-        self.assertEqual(status, 200)
         readiness = payload["readiness"]
         self.assertFalse(readiness["ready"])
         self.assertEqual(readiness["outcome"], "blocked")

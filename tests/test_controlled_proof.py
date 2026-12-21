@@ -463,7 +463,7 @@ class ControlledProofContractTests(TestCase):
                 controlled_proof,
                 "_write_json_atomic",
                 side_effect=interrupt_receipt,
-            ), self.assertRaises(OSError):
+            ), self.assertRaisesRegex(OSError, "simulated interruption before receipt commit"):
                 commit_controlled_proof_owner_receipt(
                     request,
                     evidence_root=temp_dir,

@@ -405,10 +405,10 @@ class WorkspaceProductRegisterPageTests(TestCase):
         self.add_products()
         first = self.service.read_products()
         cursor = first["page"]["next_cursor"]
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "product source or selection changed"):
             self.service.read_products(query="sample", cursor=cursor)
         self.service.authority.value = replace(self.snapshot, revision="c" * 40)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "product source or selection changed"):
             self.service.read_products(cursor=cursor)
 
     def test_complete_continuity_batches_latest_readiness_without_losing_evidence(self) -> None:

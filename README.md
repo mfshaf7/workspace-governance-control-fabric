@@ -304,6 +304,13 @@ removes it after the run, so evidence never depends on ambient host packages.
 The initial validation surface checks that the repository keeps its minimum
 governance documentation, review controls, and Python scaffold in place.
 
+For records shared across installations, compare the exact records on each
+page and the continuation key. Include another installation with a similar
+record so a mix-up cannot pass a count check. For a rejected change, verify
+the reason and check what was saved in the record, revision and operation
+tables. In a disposable copy, repeat an item or swap installations to check
+that the test would catch it.
+
 Local validation:
 
 ```bash

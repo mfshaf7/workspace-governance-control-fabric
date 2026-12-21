@@ -150,7 +150,7 @@ class EvidenceProjectionTests(TestCase):
         invalid_receipt = dict(SAMPLE_RECEIPT)
         invalid_receipt.pop("receipt_id")
 
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "receipt_id"):
             project_receipt_to_art_completion_evidence(
                 invalid_receipt,
                 changed_surfaces=["`surface`: change."],
