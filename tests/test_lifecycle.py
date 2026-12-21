@@ -133,13 +133,13 @@ class LifecycleTests(TestCase):
             self.assertIn("lifecycle.retention.applied", ledger.read_text(encoding="utf-8"))
 
     def test_retention_profile_rejects_unknown_profile(self) -> None:
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "unknown retention profile"):
             retention_thresholds("unknown")
 
     def test_retention_paths_must_stay_inside_repo_root(self) -> None:
         with tempfile.TemporaryDirectory(dir=REPO_ROOT) as temp_dir:
             root = Path(temp_dir)
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "stay inside the repository root"):
                 build_retention_plan(
                     artifact_root="/tmp",
                     ledger_path=".wgcf/ledger.jsonl",

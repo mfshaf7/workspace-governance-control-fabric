@@ -122,7 +122,7 @@ class OperatorSurfaceTests(TestCase):
 
             outside_receipt = temp_path / "outside-receipt.json"
             outside_receipt.write_text(json.dumps(result.receipt.to_record()), encoding="utf-8")
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "receipt not found"):
                 inspect_control_receipt(outside_receipt, receipt_dir=temp_path / "receipts")
 
     def test_operator_readiness_decision_is_compact_and_read_only(self) -> None:

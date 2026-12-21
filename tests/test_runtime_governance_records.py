@@ -72,7 +72,7 @@ class RuntimeGovernanceRecordTests(TestCase):
         self.assertEqual(record.details["approver"], "Security Architecture")
 
     def test_approval_without_authority_ref_is_rejected(self) -> None:
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "authority ref"):
             record_approval_decision(
                 approval_ref="missing-authority",
                 approver="Security Architecture",

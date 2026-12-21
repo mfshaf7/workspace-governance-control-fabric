@@ -72,11 +72,11 @@ class RecordAuthorityFreshnessTests(unittest.TestCase):
         self.save()
         self.assertEqual(self.check(), self.revision)
         self.assertEqual(self.check(revision=False), self.revision)
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "stale or inconsistent"):
             require_record_authority_freshness(self.root, "workspace-governance", old_revision, env=self.env, now=self.now)
 
     def test_absent_malformed_symlink_oversized_expired_wrong_owner_ref_and_revision_deny(self):
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "stale or inconsistent"):
             self.check()
         for value in [None, [], "invalid", {**self.value, "schema_version": True},
             {**self.value, "owner_repo": "workspace-prototype-studio"},
@@ -88,25 +88,25 @@ class RecordAuthorityFreshnessTests(unittest.TestCase):
             {**self.value, "reviewed_revision": "f" * 40}]:
             with self.subTest(value_type=type(value).__name__):
                 self.file.write_text(json.dumps(value))
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, "stale or inconsistent"):
                     self.check()
         self.file.write_text(" " * 2049)
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "stale or inconsistent"):
             self.check()
         self.file.unlink()
         self.file.symlink_to(self.root / "records.json")
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "stale or inconsistent"):
             self.check()
 
     def test_working_tree_reader_denies_dirty_or_old_checkout_and_history_rewrite(self):
         self.save()
         (self.root / "records.json").write_text("dirty")
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "stale or inconsistent"):
             self.check(revision=False)
         self.git("add", ".")
         self.git("commit", "-m", "new record")
         # A fresh ref does not grant authority to different checked-out data.
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "stale or inconsistent"):
             self.check(revision=False)
         self.git("checkout", "--orphan", "unrelated")
         self.git("commit", "-m", "unrelated root")
@@ -114,7 +114,7 @@ class RecordAuthorityFreshnessTests(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/main", self.revision)
         self.value["record_revision"] = self.revision
         self.save()
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "stale or inconsistent"):
             self.check()
 
     def test_all_existing_canonical_snapshot_readers_require_the_commissioned_checkpoint(self):
