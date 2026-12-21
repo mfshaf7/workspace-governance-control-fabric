@@ -436,7 +436,7 @@ class RepositoryLifecycleReadinessTests(TestCase):
             self.service.read(token, actor="workspace-governance-control-fabric")
 
     def test_only_dedicated_review_can_enable_the_two_provider_actions(self):
-        self.assertFalse(self.contracts.lifecycle_activation_enabled)
+        self.assertTrue(self.contracts.lifecycle_activation_enabled)
         activation = self.contracts.manifest["lifecycle_activation"] = {
             "enabled": True, "allowed_runtime_profile": "dev-integration",
             "active_capabilities": ["archive-provider", "unarchive-provider"],
@@ -448,14 +448,24 @@ class RepositoryLifecycleReadinessTests(TestCase):
         activation["active_capabilities"].append("transfer-workspace-custody")
         self.assertFalse(self.contracts.lifecycle_activation_enabled)
 
-    def test_normal_runtime_remains_blocked_by_upstream_activation(self) -> None:
-        with patch.dict(
-            "os.environ",
-            {
-                "WGCF_RUNTIME_PROFILE": "dev-integration",
-                "WGCF_REPOSITORY_LIFECYCLE_READINESS_ENABLED": "true",
-            },
-            clear=False,
+    def test_reviewed_source_still_requires_inventory(self) -> None:
+        with patch.dict("os.environ", {
+            "WGCF_RUNTIME_PROFILE": "dev-integration",
+            "WGCF_REPOSITORY_LIFECYCLE_READINESS_ENABLED": "true",
+            "WGCF_WORKSPACE_GOVERNANCE_REPO_ROOT": "",
+        }):
+            with self.assertRaisesRegex(
+                RepositoryLifecycleReadinessUnavailable,
+                "Repository inventory is not configured",
+            ):
+                build_repository_lifecycle_readiness_runtime()
+
+    def test_disabled_lifecycle_review_denies_even_when_requested(self) -> None:
+        with patch.dict("os.environ", {
+            "WGCF_RUNTIME_PROFILE": "dev-integration",
+            "WGCF_REPOSITORY_LIFECYCLE_READINESS_ENABLED": "true",
+        }), patch.object(RepositoryCustodyContractBundle, "load", return_value=self.contracts), patch.dict(
+            self.contracts.manifest, {"lifecycle_activation": {"enabled": False}},
         ):
             with self.assertRaisesRegex(
                 RepositoryLifecycleReadinessUnavailable,
