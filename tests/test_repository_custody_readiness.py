@@ -535,7 +535,12 @@ class RepositoryCustodyReadinessTests(TestCase):
             build_repository_lifecycle_readiness_runtime,
             RepositoryLifecycleReadinessUnavailable,
         )
-        with patch.dict(
+        self.assertTrue(self.contracts.runtime_activation_enabled)
+        lifecycle = copy.deepcopy(self.contracts.manifest["lifecycle_activation"])
+        lifecycle["security_review"] = copy.deepcopy(self.contracts.manifest["activation_review"])
+        with patch.object(RepositoryCustodyContractBundle, "load", return_value=self.contracts), patch.dict(
+            self.contracts.manifest, {"lifecycle_activation": lifecycle},
+        ), patch.dict(
             "os.environ",
             {
                 **self.runtime_environment(),

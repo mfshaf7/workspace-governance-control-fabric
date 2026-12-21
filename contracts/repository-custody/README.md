@@ -29,5 +29,8 @@ The manifest binds the merged Security controlled-activation review and its
 content digest, and admits only `link-existing` and `provision-new`. The normal
 factory additionally requires the `dev-integration` profile and explicit
 Platform enablement. Missing or invalid review metadata, disabled source
-activation and other profiles fail closed. Lifecycle activation is unchanged
-and remains denied; this does not activate providers or downstream admission.
+activation and other profiles fail closed. The separate
+`lifecycle_activation` entry pins the 21 December 2026 Security review
+for exactly archive and unarchive in `dev-integration`.
+The general contract-only flag and provisioning review cannot enable these
+actions. Platform checks the matching source pins and the composed decision.

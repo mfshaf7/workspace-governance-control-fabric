@@ -1204,6 +1204,10 @@ def create_app(
             caller_id, caller_secret = _registry_caller(request)
             governance_history_auth_runtime().authorize(caller_id, caller_secret)
             params=request.query_params
+            if params.get("view") == "repositories":
+                if set(params) != {"view", "key"} or len(params.getlist("view")) != 1:
+                    raise HTTPException(status_code=400, detail="select exact repository keys")
+                return workspace_continuity_runtime().read_repositories(params.getlist("key"))
             if params.get("view")=="products":
                 if any(key not in {"view","query","maturity","posture","cursor","id"} or len(params.getlist(key))!=1 for key in params.keys()):
                     raise HTTPException(status_code=400,detail="select one product query")
@@ -1573,6 +1577,18 @@ def create_app(
         except RepositoryCustodyReadinessError as exc:
             raise _repository_custody_readiness_http_exception(exc) from exc
 
+    @app.get("/v1/readiness/repository-lifecycle/impact/{repository_id}/{action}")
+    async def read_repository_impact(request: Request, repository_id: str, action: str) -> dict[str, Any]:
+        try:
+            service, authorizer = repository_lifecycle_readiness_runtime()
+            caller_id, caller_secret = _registry_caller(request)
+            authorizer.authorize(caller_id, caller_secret, "evaluate-readiness")
+            return await run_in_threadpool(service.impact, repository_id, action)
+        except ArtifactRegistryError as exc:
+            raise _artifact_registry_http_exception(exc) from exc
+        except RepositoryLifecycleReadinessError as exc:
+            raise _repository_lifecycle_readiness_http_exception(exc) from exc
+
     @app.post("/v1/readiness/repository-lifecycle")
     async def issue_repository_lifecycle_readiness(request: Request) -> dict[str, Any]:
         try:
@@ -1584,7 +1600,7 @@ def create_app(
                 limit=MAX_REPOSITORY_LIFECYCLE_READINESS_REQUEST_BYTES,
                 label="repository lifecycle readiness request",
             )
-            return service.issue(raw_request, actor=caller_id).to_record()
+            return (await run_in_threadpool(service.issue, raw_request, actor=caller_id)).to_record()
         except ArtifactRegistryError as exc:
             raise _artifact_registry_http_exception(exc) from exc
         except RepositoryLifecycleReadinessError as exc:

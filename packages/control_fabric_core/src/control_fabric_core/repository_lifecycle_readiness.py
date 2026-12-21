@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import hashlib
 import os
 import re
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -18,6 +19,9 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .artifact_registry import RUNTIME_PROFILE_ENV, SERVICE_IDENTITY_ENV, read_implementation_ref
 from .canonical_json import canonical_digest, strict_json_loads
+from .repository_lifecycle_impact import ImpactUnavailable, RepositoryImpact
+from .instance_record_reads import build_instance_record_read_runtime
+from .workspace_inventory_contracts import InventoryAuthority, InventoryContracts
 from .database import create_session_factory
 from .db.models import LedgerEvent, RepositoryLifecycleDecisionRecord
 from .repository_custody_contracts import (
@@ -129,6 +133,7 @@ class RepositoryLifecycleReadinessService:
         service_identity_ref: str,
         implementation_ref: str,
         contract_bundle: RepositoryCustodyContractBundle | None = None,
+        impact_reader: RepositoryImpact | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not service_identity_ref.strip():
@@ -145,14 +150,32 @@ class RepositoryLifecycleReadinessService:
             raise RepositoryLifecycleReadinessUnavailable(
                 "repository lifecycle readiness contracts are unavailable",
             ) from exc
+        self._impact_reader = impact_reader
         self._sessions = session_factory
         self._service_identity_ref = service_identity_ref.strip()
         self._implementation_ref = implementation_ref
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
+    def impact(self, repository_id: str, action: str) -> dict[str, Any]:
+        if not re.fullmatch(r"[1-9][0-9]{0,31}", repository_id) or action not in _PROVIDER_ACTIONS:
+            raise RepositoryLifecycleReadinessRequestError("invalid_target", "Select one GitHub repository and action.")
+        if self._impact_reader is None:
+            raise RepositoryLifecycleReadinessUnavailable("Repository impact checks are unavailable.")
+        try:
+            return self._impact_reader.assess(repository_id, action)
+        except ImpactUnavailable as exc:
+            raise RepositoryLifecycleReadinessUnavailable("Current repository impact cannot be verified.") from exc
+
     def issue(self, raw_request: bytes, *, actor: str) -> RepositoryLifecycleReadinessResult:
         prepared = prepare_repository_lifecycle_request(raw_request, contracts=self._contracts)
         try:
+            request = prepared.request
+            if request["action"] in _PROVIDER_ACTIONS and request["repository_identity"]["provider"] == "github":
+                observed = self.impact(request["repository_identity"]["provider_repository_id"], request["action"])
+                if any(observed[key] != request["impact"][key] for key in (
+                    "impact_assessment_ref", "finding_count", "blocking_finding_count",
+                )):
+                    raise RepositoryLifecycleReadinessConflict("Repository impact changed. Review the action again.")
             existing = self._find_by_request_id(prepared.request_id)
             if existing is not None:
                 if existing.request_digest != prepared.request_digest:
@@ -576,11 +599,16 @@ def build_repository_lifecycle_readiness_runtime() -> RepositoryLifecycleReadine
             "repository lifecycle readiness has not been activated",
         )
     contracts = RepositoryCustodyContractBundle.load()
-    if contracts.authority["runtime_activation"]["enabled"] is not True:
+    if not contracts.lifecycle_activation_enabled:
         raise RepositoryLifecycleReadinessUnavailable(
             "repository lifecycle authority has not activated the runtime",
         )
+    root = os.environ.get("WGCF_WORKSPACE_GOVERNANCE_REPO_ROOT", "").strip()
+    if not root:
+        raise RepositoryLifecycleReadinessUnavailable("Repository inventory is not configured.")
     return RepositoryLifecycleReadinessService(
+        impact_reader=RepositoryImpact(InventoryAuthority(Path(root), InventoryContracts.load()),
+                                       build_instance_record_read_runtime()),
         session_factory=create_session_factory(),
         service_identity_ref=os.environ.get(SERVICE_IDENTITY_ENV, "").strip(),
         implementation_ref=read_implementation_ref(),

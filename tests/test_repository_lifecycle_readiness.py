@@ -4,7 +4,7 @@ import copy
 from datetime import datetime, timezone
 import json
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
@@ -35,7 +35,14 @@ class RepositoryLifecycleReadinessTests(TestCase):
         metadata.create_all(self.engine)
         self.sessions = sessionmaker(self.engine, expire_on_commit=False)
         self.contracts = RepositoryCustodyContractBundle.load()
+        reader = Mock()
+        reader.assess.side_effect = lambda _repository_id, action: {
+            "impact_assessment_ref": self.ref(f"impact/{action}"),
+            "finding_count": 0,
+            "blocking_finding_count": 0,
+        }
         self.service = RepositoryLifecycleReadinessService(
+            impact_reader=reader,
             session_factory=self.sessions,
             service_identity_ref=SERVICE_IDENTITY_REF,
             implementation_ref=IMPLEMENTATION_REF,
@@ -161,6 +168,21 @@ class RepositoryLifecycleReadinessTests(TestCase):
         payload.pop("request_digest", None)
         payload["request_digest"] = canonical_digest(payload)
         return canonical_json_bytes(payload)
+
+    def test_provider_action_requires_a_working_inventory_reader(self):
+        self.service._impact_reader = None
+        with self.assertRaises(RepositoryLifecycleReadinessUnavailable):
+            self.service.issue(self.request("archive-provider"), actor="operator-orchestration-service")
+
+    def test_operator_review_invalidated_by_real_impact_change_even_on_reissue(self):
+        payload = json.loads(self.request("archive-provider"))
+        self.service._impact_reader = Mock()
+        self.service._impact_reader.assess.return_value = copy.deepcopy(payload["impact"])
+        issued = self.service.issue(self.encode(payload), actor="operator-orchestration-service")
+        self.assertEqual(issued.decision["outcome"], "allowed")
+        self.service._impact_reader.assess.return_value["finding_count"] = 1
+        with self.assertRaises(RepositoryLifecycleReadinessConflict):
+            self.service.issue(self.encode(payload), actor="operator-orchestration-service")
 
     def test_positive_lifecycle_matrix_emits_exact_next_actions_and_gates(self) -> None:
         expected = {
@@ -413,14 +435,37 @@ class RepositoryLifecycleReadinessTests(TestCase):
         ):
             self.service.read(token, actor="workspace-governance-control-fabric")
 
-    def test_normal_runtime_remains_blocked_by_upstream_activation(self) -> None:
-        with patch.dict(
-            "os.environ",
-            {
-                "WGCF_RUNTIME_PROFILE": "dev-integration",
-                "WGCF_REPOSITORY_LIFECYCLE_READINESS_ENABLED": "true",
-            },
-            clear=False,
+    def test_only_dedicated_review_can_enable_the_two_provider_actions(self):
+        self.assertTrue(self.contracts.lifecycle_activation_enabled)
+        activation = self.contracts.manifest["lifecycle_activation"] = {
+            "enabled": True, "allowed_runtime_profile": "dev-integration",
+            "active_capabilities": ["archive-provider", "unarchive-provider"],
+            "security_review": copy.deepcopy(self.contracts.manifest["activation_review"]),
+        }
+        self.assertFalse(self.contracts.lifecycle_activation_enabled)
+        activation["security_review"]["path"] = "docs/reviews/components/2026-12-21-repository-lifecycle.md"
+        self.assertTrue(self.contracts.lifecycle_activation_enabled)
+        activation["active_capabilities"].append("transfer-workspace-custody")
+        self.assertFalse(self.contracts.lifecycle_activation_enabled)
+
+    def test_reviewed_source_still_requires_inventory(self) -> None:
+        with patch.dict("os.environ", {
+            "WGCF_RUNTIME_PROFILE": "dev-integration",
+            "WGCF_REPOSITORY_LIFECYCLE_READINESS_ENABLED": "true",
+            "WGCF_WORKSPACE_GOVERNANCE_REPO_ROOT": "",
+        }):
+            with self.assertRaisesRegex(
+                RepositoryLifecycleReadinessUnavailable,
+                "Repository inventory is not configured",
+            ):
+                build_repository_lifecycle_readiness_runtime()
+
+    def test_disabled_lifecycle_review_denies_even_when_requested(self) -> None:
+        with patch.dict("os.environ", {
+            "WGCF_RUNTIME_PROFILE": "dev-integration",
+            "WGCF_REPOSITORY_LIFECYCLE_READINESS_ENABLED": "true",
+        }), patch.object(RepositoryCustodyContractBundle, "load", return_value=self.contracts), patch.dict(
+            self.contracts.manifest, {"lifecycle_activation": {"enabled": False}},
         ):
             with self.assertRaisesRegex(
                 RepositoryLifecycleReadinessUnavailable,

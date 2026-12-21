@@ -169,7 +169,9 @@ class StubRepositoryCustodyReadiness(StubDeliveryArtReadiness):
 
 
 class StubRepositoryLifecycleReadiness(StubDeliveryArtReadiness):
-    pass
+    def impact(self, repository_id: str, action: str):
+        return {"repository_id": repository_id, "action": action}
+
 
 
 class StubGovernanceHistory:
@@ -196,6 +198,9 @@ class StubWorkspaceContinuityProjection:
             "projection_state": "current",
             "products": [{"product_id": "product:governance-operations-console"}],
         }
+
+    def read_repositories(self, keys):
+        return {"artifact_type": "workspace-repository-statuses", "selection": keys}
 
     def read_products(self, **selection) -> dict[str, Any]:
         self.product_calls.append(selection)
@@ -484,6 +489,18 @@ class ApiTests(TestCase):
         self.assertEqual(status, 401)
         self.assertEqual(body["detail"], "governance-history caller authentication failed")
         self.assertEqual(projection.calls, 0)
+
+    def test_registration_selection_is_authenticated_and_read_only(self) -> None:
+        app, projection = self.workspace_continuity_app()
+        path = "/v1/projections/workspace-continuity?view=repositories&key=" + "a" * 64
+        headers = {"x-wgcf-caller-id": "governance-operations-console", "x-wgcf-caller-secret": "h" * 32}
+        self.assertEqual(asyncio.run(asgi_request_json("GET", path, app=app))[0], 401)
+        status, body = asyncio.run(asgi_request_json("GET", path, app=app, headers=headers))
+        self.assertEqual((status, body["selection"]), (200, ["a" * 64]))
+        for suffix in ("&view=products", "&name=raw", "&cursor=next"):
+            self.assertEqual(asyncio.run(asgi_request_json("GET", path + suffix, app=app, headers=headers))[0], 400)
+        with patch.object(projection, "read_repositories", side_effect=WorkspaceContinuityProjectionUnavailable()):
+            self.assertEqual(asyncio.run(asgi_request_json("GET", path, app=app, headers=headers))[0], 503)
 
     def test_product_register_authentication_selection_and_source_errors(self) -> None:
         app, projection = self.workspace_continuity_app()
@@ -1398,6 +1415,14 @@ class ApiTests(TestCase):
             "x-wgcf-caller-id": "workspace-governance-control-fabric",
             "x-wgcf-caller-secret": "r" * 32,
         }
+        path = "/v1/readiness/repository-lifecycle/impact/77/archive-provider"
+        self.assertEqual(
+            (200, {"repository_id": "77", "action": "archive-provider"}),
+            asyncio.run(asgi_request_json("GET", path, app=app, headers=oos_headers)),
+        )
+        self.assertEqual(403, asyncio.run(
+            asgi_request_json("GET", path, app=app, headers=reconciler_headers)
+        )[0])
         token = "e" * 24
 
         issue_status, issue_payload = asyncio.run(

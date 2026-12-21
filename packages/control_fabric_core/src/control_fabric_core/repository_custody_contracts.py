@@ -131,6 +131,24 @@ class RepositoryCustodyContractBundle:
         return self.manifest.get("runtime_activation") is True
 
     @property
+    def lifecycle_activation_enabled(self) -> bool:
+        activation = self.manifest.get("lifecycle_activation")
+        if not isinstance(activation, dict) or activation.get("enabled") is not True:
+            return False
+        review = activation.get("security_review")
+        return (
+            self.runtime_activation_enabled
+            and activation.get("allowed_runtime_profile") == "dev-integration"
+            and activation.get("active_capabilities") == ["archive-provider", "unarchive-provider"]
+            and isinstance(review, dict)
+            and review.get("repo") == "security-architecture"
+            and review.get("path") == "docs/reviews/components/2026-12-21-repository-lifecycle.md"
+            and review.get("decision") == "approved-with-findings"
+            and bool(_COMMIT_PATTERN.fullmatch(str(review.get("commit", ""))))
+            and bool(re.fullmatch(r"[0-9a-f]{64}", str(review.get("content_sha256", ""))))
+        )
+
+    @property
     def first_active_capability(self) -> str:
         return str(self.authority["runtime_activation"]["first_active_capability"])
 

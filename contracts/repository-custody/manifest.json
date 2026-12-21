@@ -6,6 +6,21 @@
     "commit": "f5e06f3c6c480ffe3d48a79f24dfe84c8d0d0e8f"
   },
   "runtime_activation": true,
+  "lifecycle_activation": {
+    "enabled": true,
+    "allowed_runtime_profile": "dev-integration",
+    "active_capabilities": [
+      "archive-provider",
+      "unarchive-provider"
+    ],
+    "security_review": {
+      "repo": "security-architecture",
+      "path": "docs/reviews/components/2026-12-21-repository-lifecycle.md",
+      "decision": "approved-with-findings",
+      "commit": "37aa36c3f6bf11abb3c0ab42427989aeb1286352",
+      "content_sha256": "9e243cff8f41f625e1149486b813f812f4c3ffe74b992e8af946f5d675833694"
+    }
+  },
   "active_capabilities": [
     "link-existing",
     "provision-new"
