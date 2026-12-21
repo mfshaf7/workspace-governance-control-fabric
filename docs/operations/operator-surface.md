@@ -108,6 +108,17 @@ Contract loading or generic `/readyz` does not prove the configured factory or
 an actual Console custody request. Commission only through the existing
 complete-runtime Platform procedure after exact-source Security acceptance.
 
+For an archive or unarchive review, the authenticated OOS caller reads
+`GET /v1/readiness/repository-lifecycle/impact/{repository_id}/{action}`.
+The service requires one active GitHub registration by immutable ID. It checks
+the committed workspace inventory and the current installation's private
+records. Repository references and ownership links from products and
+components count once per non-retired record. Private consumer names stay
+inside the service. The response includes the target, counts and a digest
+binding the action, registration and links. A new decision and reuse of an
+existing decision both require a matching assessment. Missing inventory,
+a conflicting registration or stale counts prevent the action.
+
 For repository lifecycle work, OOS submits the canonical
 `repository_lifecycle_request` to
 `POST /v1/readiness/repository-lifecycle`. WGCF checks the exact custody policy
@@ -122,9 +133,10 @@ or inconsistent requests fail closed. Every decision records
 retrieved from
 `GET /v1/readiness/repository-lifecycle/{decision_token}`.
 
-These routes remain disabled in the normal runtime until the upstream authority
-and explicit deployment gate both activate it. Sandbox tests may inject the
-service before activation. OOS owns the later command lifecycle, provider
+The WGCF lifecycle manifest and the matching Platform deployment must both
+enable archive and unarchive for the reviewed dev-integration release. The
+upstream custody contract defines the policy and grants no general activation.
+Sandbox tests may inject the service before activation. OOS owns the later command lifecycle, provider
 or workspace readback, custody mutation, reversal, terminal receipts, and
 immutable history.
 
@@ -342,10 +354,20 @@ Governance, or replace the OOS workflow and terminal publication authority.
 
 ### Product register pages
 
+For repository registration, use the same authenticated read with
+`view=repositories` and one to 25 sorted unique `key` parameters. Each key is
+the lowercase SHA-256 hex digest of the UTF-8 workspace identifier including
+`repo:`. Do not include private names or credentials in the query. The
+`workspace-repository-statuses` reply covers every key, including confirmed
+absence. Check its digest and revision. A read failure cannot establish absence.
+Only committed evidence is in this reply. The Console checks installation
+records independently and requires an active match before use. The service
+rechecks authority freshness before reusing a revision's status index.
+
 `GET /v1/projections/workspace-continuity?view=products` uses the same authenticated
 read credential. Optional `query`, `maturity` and `posture` select a source-wide
 product register page. It returns `workspace-products-page`, a digest-bound
-selection, filtered total, authority revision and at most25 products. Pass
+selection, filtered total, authority revision and at most 25 products. Pass
 `page.next_cursor` unchanged; a changed source or selection requires first-page
 refresh. `id=product:<name>` independently reads the exact original.
 

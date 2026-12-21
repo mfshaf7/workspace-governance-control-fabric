@@ -59,6 +59,28 @@ class InstanceRecordStoreTests(TestCase):
                                                    "full_name": f"example-org/{name}"}},
                 "decision": {"ref": "operator:test/accepted"}}
 
+    def test_references_are_exact_scoped_verified_and_exclude_retired_records(self):
+        for index, (name, posture, ref, instance) in enumerate((
+            ("one", "active", "target", "installation-a"),
+            ("two", "active", "target", "installation-b"),
+            ("three", "retired", "target", "installation-a"),
+            ("four", "active", "target-other", "installation-a"),
+            ("target", "active", "target", "installation-a"),
+        )):
+            command = self.command(name=name, phase="inventory", provider_id=str(index + 1),
+                                   key="request-" + name, instance=instance)
+            command["record"].update(posture=posture, allowed_authoritative_refs=[ref])
+            result = self.apply(command)
+            if name == "one":
+                digest = result["receipt"]["receipt_digest"]
+        def read():
+            return self.store.repository_referrers(instance_id="installation-a", name="target")
+        self.assertEqual(read(), [("repo:one", digest)])
+        with self.sessions.begin() as session:
+            session.execute(update(Record).where(Record.record_id == "repo:one").values(record_digest="invalid"))
+        with self.assertRaises(InstanceRecordUnavailable):
+            read()
+
     def apply(self, command):
         return self.store.commit(command, actor="oos:test")
 

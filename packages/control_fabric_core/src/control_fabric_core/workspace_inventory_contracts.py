@@ -226,7 +226,7 @@ class InventoryAuthority:
         except (OSError, subprocess.SubprocessError) as exc:
             raise InventoryUnavailable("committed active inventory authority is unavailable") from exc
 
-    def snapshot(self) -> InventorySnapshot:
+    def current_revision(self) -> str:
         revision = self._git(
             "rev-parse", "--verify", f"{self.trusted_ref}^{{commit}}"
         ).decode().strip()
@@ -234,6 +234,10 @@ class InventoryAuthority:
             raise InventoryUnavailable("active inventory authority revision is invalid")
         require_record_authority_freshness(self.repo_root, "workspace-governance", revision,
             trusted_ref=self.trusted_ref, unavailable=InventoryUnavailable)
+        return revision
+
+    def snapshot(self) -> InventorySnapshot:
+        revision = self.current_revision()
         self._git(
             "merge-base",
             "--is-ancestor",

@@ -6,6 +6,7 @@
     "commit": "f5e06f3c6c480ffe3d48a79f24dfe84c8d0d0e8f"
   },
   "runtime_activation": true,
+  "lifecycle_activation": {"enabled": false},
   "active_capabilities": [
     "link-existing",
     "provision-new"

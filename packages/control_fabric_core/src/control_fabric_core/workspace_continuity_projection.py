@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import base64
+import hashlib
 import re
 from datetime import datetime, timezone
 import json
@@ -69,6 +70,7 @@ class WorkspaceContinuityProjectionService:
         clock: Callable[[], datetime] | None = None,
         readiness_actor: str | None = None,
     ) -> None:
+        self._repository_index: tuple[str, dict[str, dict[str, Any]]] | None = None
         self.sessions = session_factory
         self.authority = authority
         self.clock = clock or (lambda: datetime.now(timezone.utc))
@@ -146,6 +148,31 @@ class WorkspaceContinuityProjectionService:
             )
         return projection
 
+    def read_repositories(self, keys: list[str]) -> dict[str, Any]:
+        if (not isinstance(keys, list) or not 1 <= len(keys) <= 25
+                or any(not isinstance(key, str) or not re.fullmatch("[a-f0-9]{64}", key) for key in keys)
+                or keys != sorted(set(keys))):
+            raise ValueError("select one to 25 unique ordered repository keys")
+        try:
+            # Only derived status facts from a verified immutable Git revision
+            # are reusable. Re-check the trusted ref and its freshness each time.
+            cached = self._repository_index
+            if cached is None or self.authority.current_revision() != cached[0]:
+                snapshot = self.authority.snapshot()
+                cached = (snapshot.revision, _repository_index(snapshot))
+                self._repository_index = cached
+            revision, index = cached
+        except (InventoryUnavailable, KeyError, TypeError, ValueError) as exc:
+            raise WorkspaceContinuityProjectionUnavailable("committed repository evidence is unavailable") from exc
+        result = {
+            "schema_version": 1, "artifact_type": "workspace-repository-statuses",
+            "projection_state": "current", "authority_revision": revision,
+            "selection": list(keys),
+            "records": [dict(index.get(key, {"key": key, "phase": "absent"})) for key in keys],
+        }
+        result["projection_digest"] = digest(result)
+        return result
+
     def read_products(self, *, query: str = "", maturity: str = "all", posture: str = "all", cursor: str | None = None, product_id: str | None = None) -> dict[str, Any]:
         if not isinstance(query,str) or len(query)>128 or maturity not in {"all","owner-managed","platform-integrated","fully-governed"} or posture not in {"all","active","suspended","retired"}:
             raise ValueError("invalid product selection")
@@ -216,6 +243,30 @@ class WorkspaceContinuityProjectionService:
             return latest
         except SQLAlchemyError as exc:
             raise WorkspaceContinuityProjectionUnavailable("Product Publication readiness ledger is unavailable") from exc
+
+
+def _repository_index(snapshot: InventorySnapshot) -> dict[str, dict[str, Any]]:
+    inventory, by_id = _inventory(snapshot)
+    intake = _intake(snapshot, set(by_id))
+    index: dict[str, dict[str, Any]] = {}
+    for phase, rows in (("inventory", inventory), ("intake", intake)):
+        for row in rows:
+            if row["kind"] != "repo":
+                continue
+            key = hashlib.sha256(row["record_id"].encode("utf-8")).hexdigest()
+            if key in index:
+                raise WorkspaceContinuityProjectionUnavailable("ambiguous repository identity")
+            entry = {"key": key, "phase": phase, "version": row["record_version"]}
+            if phase == "inventory":
+                if row["posture"] not in {"active", "suspended", "retired"}:
+                    raise WorkspaceContinuityProjectionUnavailable("unknown repository posture")
+                entry.update(status=row["posture"], lifecycle=row["lifecycle"])
+            else:
+                if row["status"] not in {"proposed", "admitted", "out-of-scope"}:
+                    raise WorkspaceContinuityProjectionUnavailable("unknown repository decision")
+                entry.update(status=row["status"])
+            index[key] = entry
+    return index
 
 
 def _inventory(

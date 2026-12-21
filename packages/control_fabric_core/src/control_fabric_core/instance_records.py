@@ -14,7 +14,7 @@ import json
 import re
 from typing import Any, Callable
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -340,6 +340,39 @@ class InstanceRecordStore:
         except SQLAlchemyError as exc:
             raise InstanceRecordUnavailable("operational record storage is unavailable") from exc
 
+    @staticmethod
+    def _current_query(conditions):
+        return select(Record, Revision, Operation).outerjoin(Revision, (
+            (Record.instance_id == Revision.instance_id) & (Record.record_id == Revision.record_id)
+            & (Record.version == Revision.version)
+        )).outerjoin(Operation, (
+            (Operation.instance_id == Revision.instance_id)
+            & (Operation.idempotency_key == Revision.receipt["idempotency_key"].as_string())
+        )).where(*conditions)
+
+    def repository_referrers(self, *, instance_id: str, name: str) -> list[tuple[str, str]]:
+        """Read verified inbound registration links without exporting private record bodies."""
+        identity = f"repo:{name}"
+        _identity(instance_id, identity)
+        conditions = catalog_conditions(instance_id, scope="inventory")
+        conditions.append(Record.record_id != identity)
+        try:
+            with self.sessions() as session:
+                if session.get_bind().dialect.name == "sqlite":
+                    links = func.json_each(Record.value, "$.allowed_authoritative_refs").table_valued("value")
+                    conditions.append(select(1).select_from(links).where(links.c.value == name).exists())
+                else:
+                    conditions.append(Record.value.contains({"allowed_authoritative_refs": [name]}))
+                result = []
+                for row in session.execute(self._current_query(conditions).execution_options(yield_per=64)):
+                    current = self._current_result(*row)
+                    if current["record"]["posture"] != "retired":
+                        receipt = current["receipt"]
+                        result.append((receipt["record_id"], receipt["receipt_digest"]))
+                return result
+        except SQLAlchemyError as exc:
+            raise InstanceRecordUnavailable("Private registration links are unavailable.") from exc
+
     def list(self, *, instance_id: str, after: str | None = None, limit: int = 25,
              query_text: str = "", scope: str = "all", record_ids: list[str] | None = None) -> dict:
         _identity(instance_id, after)
@@ -354,13 +387,7 @@ class InstanceRecordStore:
             conditions.append(Record.record_id.in_(record_ids))
         try:
             with self.sessions() as session:
-                query = select(Record, Revision, Operation).outerjoin(Revision, (
-                    (Record.instance_id == Revision.instance_id) & (Record.record_id == Revision.record_id)
-                    & (Record.version == Revision.version)
-                )).outerjoin(Operation, (
-                    (Operation.instance_id == Revision.instance_id)
-                    & (Operation.idempotency_key == Revision.receipt["idempotency_key"].as_string())
-                )).where(*conditions)
+                query = self._current_query(conditions)
                 if after is not None:
                     query = query.where(Record.record_id > after)
                 rows = list(session.execute(query.order_by(Record.record_id).limit(limit + 1)))

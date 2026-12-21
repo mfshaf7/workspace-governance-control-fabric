@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
@@ -38,6 +39,9 @@ class StubAuthority:
     def __init__(self, snapshot: InventorySnapshot) -> None:
         self.value = snapshot
 
+    def current_revision(self) -> str:
+        return self.value.revision
+
     def snapshot(self) -> InventorySnapshot:
         return copy.deepcopy(self.value)
 
@@ -53,6 +57,48 @@ class WorkspaceContinuityProjectionTests(TestCase):
             authority=StubAuthority(self.snapshot),
             clock=lambda: NOW,
         )
+
+    def test_scoped_repository_status_does_not_load_readiness(self) -> None:
+        from unittest.mock import patch
+        from control_fabric_core.workspace_inventory_contracts import InventoryUnavailable
+        authority = self.service.authority
+        inventory = self.snapshot.records["repos"]
+        active = copy.deepcopy(self.snapshot.records["products"]["products"]["console"])
+        active["record"]["id"] = "repo:existing"
+        active["record"]["lineage"].update(source="legacy-migration", intake_entry_version=None)
+        inventory["repos"]["existing"] = active
+        review = copy.deepcopy(self.snapshot.records["intake-register"]["components"]["temporal"])
+        review["record"]["id"] = "repo:example"
+        review["status"] = "admitted"
+        self.snapshot.records["intake-register"]["repos"]["example"] = review
+        keys = {name: hashlib.sha256(f"repo:{name}".encode()).hexdigest() for name in ["existing", "example", "unknown"]}
+        selection = sorted(keys.values())
+        with patch.object(self.service, "_publication_readiness", side_effect=AssertionError), patch.object(
+                authority, "snapshot", wraps=authority.snapshot) as read:
+            body = self.service.read_repositories(selection)
+            self.assertEqual(body.pop("projection_digest"), digest(body))
+            self.assertEqual(body["selection"], selection)
+            records = {row["key"]: row for row in body["records"]}
+            self.assertEqual(records[keys["unknown"]], {"phase": "absent", "key": keys["unknown"]})
+            self.assertEqual(records[keys["example"]]["phase"], "intake")
+            self.assertEqual(records[keys["existing"]]["status"], "active")
+            records[keys["existing"]]["status"] = "retired"
+            self.assertEqual(self.service.read_repositories([keys["existing"]])["records"][0]["status"], "active")
+            self.assertEqual(read.call_count, 1)
+            with patch.object(authority, "current_revision", side_effect=InventoryUnavailable()):
+                with self.assertRaises(WorkspaceContinuityProjectionUnavailable):
+                    self.service.read_repositories(selection)
+            authority.value = InventorySnapshot("b" * 40, self.snapshot.records, self.snapshot.file_digests)
+            active["posture"] = "suspended"
+            self.assertEqual(self.service.read_repositories([keys["existing"]])["records"][0]["status"], "suspended")
+            self.assertEqual(read.call_count, 2)
+        for invalid in ([], ["owner"], [selection[0]] * 2, selection[::-1], [f"{i:064x}" for i in range(26)]):
+            with self.assertRaises(ValueError):
+                self.service.read_repositories(invalid)
+        authority.value = InventorySnapshot("c" * 40, self.snapshot.records, self.snapshot.file_digests)
+        review["record"]["id"] = "repo:existing"
+        with self.assertRaises(WorkspaceContinuityProjectionUnavailable):
+            self.service.read_repositories(selection)
 
     def test_case_1294_positive_projects_one_canonical_identity_across_sources(self) -> None:
         self._store_readiness(expires_at=NOW + timedelta(minutes=5))
